@@ -21,11 +21,11 @@ logger = logging.getLogger(__name__)
 
 class AtomicWalletService:
     _db = None
-
+    
     @classmethod
     def set_db(cls, db):
         cls._db = db
-
+    
     @classmethod
     async def credit_deposit(
         cls,
@@ -42,9 +42,9 @@ class AtomicWalletService:
     ) -> Tuple[bool, Optional[str]]:
         """
         Atomically credit deposit to wallet with bonus to play_credits.
-
+        
         Idempotent: Safe to call multiple times with same request_id.
-
+        
         Args:
             user_id: User ID
             net_amount: Net deposit amount (after fees) → goes to balance
@@ -56,7 +56,7 @@ class AtomicWalletService:
             bonus_percent: Bonus percentage
             payment_method_name: Payment method name
             idempotency_key: Optional additional idempotency key
-
+        
         Returns:
             (success: bool, error_message: Optional[str])
         """
@@ -66,14 +66,14 @@ class AtomicWalletService:
             "type": "deposit",
             "user_id": user_id
         })
-
+        
         if existing_txn:
             logger.info(f"Deposit already credited for request {request_id} - idempotent")
             return True, None
-
+        
         # ATOMIC OPERATION: Update wallet and create transaction in sequence
         # MongoDB ensures document-level atomicity
-
+        
         try:
             # 1. Credit wallet (balance + play_credits)
             result = await cls._db.wallets.update_one(
@@ -86,7 +86,7 @@ class AtomicWalletService:
                 },
                 upsert=True
             )
-
+            
             # 2. Record transaction with request_id for idempotency
             txn_id = str(uuid.uuid4())
             txn = {
@@ -101,11 +101,11 @@ class AtomicWalletService:
                 "payment_method": payment_method_name,
                 "created_at": datetime.now(timezone.utc).isoformat()
             }
-
+            
             # NOTE: session is optional; if transactions are unavailable (standalone Mongo),
             # operations still remain idempotent via request_id.
             await cls._db.transactions.insert_one(txn)
-
+            
             # 3. Record fee transaction if applicable
             if fee_amount and fee_amount > 0:
                 await cls._db.transactions.insert_one({
@@ -118,7 +118,7 @@ class AtomicWalletService:
                     "parent_txn_id": txn_id,
                     "created_at": datetime.now(timezone.utc).isoformat()
                 })
-
+            
             # 4. Record bonus transaction if applicable
             if bonus_amount and bonus_amount > 0:
                 await cls._db.transactions.insert_one({
@@ -131,14 +131,14 @@ class AtomicWalletService:
                     "parent_txn_id": txn_id,
                     "created_at": datetime.now(timezone.utc).isoformat()
                 })
-
+            
             logger.info(f"Deposit credited atomically: user={user_id}, net={net_amount}, bonus={bonus_amount}, request={request_id}")
             return True, None
-
+            
         except Exception as e:
             logger.error(f"Atomic deposit credit failed: {e}")
             return False, f"Failed to credit deposit: {str(e)}"
-
+    
     @classmethod
     async def hold_withdrawal(
         cls,
@@ -148,9 +148,9 @@ class AtomicWalletService:
     ) -> Tuple[bool, Optional[str]]:
         """
         Atomically hold funds for withdrawal (deduct balance, add to pending).
-
+        
         Idempotent: Safe to call multiple times with same request_id.
-
+        
         Returns:
             (success: bool, error_message: Optional[str])
         """
@@ -160,30 +160,30 @@ class AtomicWalletService:
             "type": "withdrawal_hold",
             "user_id": user_id
         })
-
+        
         if existing_hold:
             logger.info(f"Withdrawal already held for request {request_id} - idempotent")
             return True, None
-
+        
         # Check sufficient balance
         wallet = await cls._db.wallets.find_one({"user_id": user_id})
         if not wallet:
             return False, "Wallet not found"
-
+        
         cash_balance = wallet.get("balance", 0)
         pending = wallet.get("pending", 0)
         available_cash = cash_balance - pending
-
+        
         if available_cash < amount:
             return False, f"Insufficient available cash. Available: ${available_cash:.2f}"
-
+        
         try:
             # 1. Deduct from balance and add to pending
             await cls._db.wallets.update_one(
                 {"user_id": user_id},
                 {"$inc": {"balance": -amount, "pending": amount}}
             )
-
+            
             # 2. Record hold transaction
             hold_txn_id = str(uuid.uuid4())
             await cls._db.transactions.insert_one({
@@ -197,14 +197,14 @@ class AtomicWalletService:
                 "description": "Funds reserved for pending withdrawal",
                 "created_at": datetime.now(timezone.utc).isoformat()
             })
-
+            
             logger.info(f"Withdrawal hold applied: user={user_id}, amount={amount}, request={request_id}")
             return True, None
-
+            
         except Exception as e:
             logger.error(f"Atomic withdrawal hold failed: {e}")
             return False, f"Failed to hold withdrawal: {str(e)}"
-
+    
     @classmethod
     async def release_hold(
         cls,
@@ -216,9 +216,9 @@ class AtomicWalletService:
         """
         Release withdrawal hold (return to balance, clear pending).
         Used when withdrawal is rejected/cancelled.
-
+        
         Idempotent: Safe to call multiple times with same request_id.
-
+        
         Returns:
             (success: bool, error_message: Optional[str])
         """
@@ -228,18 +228,18 @@ class AtomicWalletService:
             "type": "withdrawal_refund",
             "user_id": user_id
         })
-
+        
         if existing_release:
             logger.info(f"Hold already released for request {request_id} - idempotent")
             return True, None
-
+        
         try:
             # 1. Return to balance and clear pending
             await cls._db.wallets.update_one(
                 {"user_id": user_id},
                 {"$inc": {"balance": amount, "pending": -amount}}
             )
-
+            
             # 2. Record refund transaction
             await cls._db.transactions.insert_one({
                 "id": str(uuid.uuid4()),
@@ -252,14 +252,14 @@ class AtomicWalletService:
                 "description": reason,
                 "created_at": datetime.now(timezone.utc).isoformat()
             })
-
+            
             logger.info(f"Hold released: user={user_id}, amount={amount}, request={request_id}")
             return True, None
-
+            
         except Exception as e:
             logger.error(f"Atomic hold release failed: {e}")
             return False, f"Failed to release hold: {str(e)}"
-
+    
     @classmethod
     async def complete_withdrawal(
         cls,
@@ -273,9 +273,9 @@ class AtomicWalletService:
         """
         Complete withdrawal by clearing pending amount.
         This is the FINAL checkpoint - applies fee and records payout.
-
+        
         Idempotent: Safe to call multiple times with same request_id.
-
+        
         Args:
             user_id: User ID
             gross_amount: Original withdrawal amount
@@ -283,7 +283,7 @@ class AtomicWalletService:
             fee_amount: Withdrawal fee
             fee_percent: Fee percentage
             payment_method_name: Payment method
-
+        
         Returns:
             (success: bool, error_message: Optional[str])
         """
@@ -293,20 +293,20 @@ class AtomicWalletService:
             "type": "withdrawal",
             "user_id": user_id
         })
-
+        
         if existing_completion:
             logger.info(f"Withdrawal already completed for request {request_id} - idempotent")
             return True, None
-
+        
         try:
             net_payout = gross_amount - fee_amount
-
+            
             # 1. Clear pending
             await cls._db.wallets.update_one(
                 {"user_id": user_id},
                 {"$inc": {"pending": -gross_amount}}
             )
-
+            
             # 2. Record main withdrawal transaction
             txn_id = str(uuid.uuid4())
             await cls._db.transactions.insert_one({
@@ -322,7 +322,7 @@ class AtomicWalletService:
                 "payment_method": payment_method_name,
                 "created_at": datetime.now(timezone.utc).isoformat()
             })
-
+            
             # 3. Record fee transaction if applicable
             if fee_amount > 0:
                 await cls._db.transactions.insert_one({
@@ -335,10 +335,10 @@ class AtomicWalletService:
                     "parent_txn_id": txn_id,
                     "created_at": datetime.now(timezone.utc).isoformat()
                 })
-
+            
             logger.info(f"Withdrawal completed: user={user_id}, gross={gross_amount}, fee={fee_amount}, net={net_payout}")
             return True, None
-
+            
         except Exception as e:
             logger.error(f"Atomic withdrawal completion failed: {e}")
             return False, f"Failed to complete withdrawal: {str(e)}"
@@ -365,7 +365,7 @@ class AtomicWalletService:
         Idempotency: if idempotency_key is provided, repeated calls return the same
         transaction record without applying the mutation again.
         """
-        if cls._db is None:
+        if not cls._db:
             raise RuntimeError("AtomicWalletService not initialized")
 
         if not user_id:

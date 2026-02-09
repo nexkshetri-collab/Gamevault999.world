@@ -15,6 +15,7 @@ All endpoints require X-Webhook-Token header for authentication.
 import uuid
 import secrets
 import logging
+import asyncio
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List
 from fastapi import APIRouter, HTTPException, Header, Depends, Body, Query, Request
@@ -23,6 +24,7 @@ from pydantic import BaseModel, Field
 from database import get_db
 from modules.webhooks.service import WebhookService
 from modules.wallet.service import WalletService
+from modules.referrals.service import ReferralService
 
 from shared.auth_deps import require_admin_bearer
 from modules.webhooks.schemas import WebhookClientRegisterRequest
@@ -49,7 +51,7 @@ async def log_webhook_event(
 ):
     """
     Log webhook event for audit trail.
-    
+
     PATCH 6: Implements webhook_events collection logging.
     """
     event = {
@@ -64,7 +66,7 @@ async def log_webhook_event(
         "related_ids": related_ids or {},
         "created_at": datetime.now(timezone.utc).isoformat()
     }
-    
+
     try:
         await db.webhook_events.insert_one(event)
         logger.debug(f"Logged webhook event: {event_type} - {result_status}")
@@ -83,6 +85,7 @@ class ClientUpsertRequest(BaseModel):
     name: Optional[str] = Field(None, description="User's display name")
     phone: Optional[str] = Field(None, description="User's phone number")
     email: Optional[str] = Field(None, description="User's email address")
+    referral_code: Optional[str] = Field(None, description="Referral code (optional one-time lifetime link)")
     metadata: Optional[dict] = Field(default_factory=dict, description="Additional metadata")
 
 
@@ -93,6 +96,21 @@ class ClientUpsertResponse(BaseModel):
     is_new: bool
     external_identity_linked: bool
     source: str
+
+
+class ApplyReferralRequest(BaseModel):
+    """Apply referral code to an existing user (one-time lifetime)."""
+    referral_code: str = Field(..., min_length=4, max_length=32)
+    user_id: Optional[str] = Field(None, description="Internal user id")
+    external_id: Optional[str] = Field(None, description="External user id")
+    source: Optional[str] = Field(None, description="Source (required if external_id is provided)")
+
+
+class ApplyReferralResponse(BaseModel):
+    status: str
+    user_id: str
+    referred_by: Optional[str] = None
+    referral_code_used: Optional[str] = None
 
 
 class MagicLinkRequest(BaseModel):
@@ -161,14 +179,14 @@ async def verify_webhook_token(x_webhook_token: str = Header(None, alias="X-Webh
     """
     Verify webhook authentication token.
     Token must match a registered webhook client in the database.
-    
+
     Returns the webhook client configuration.
     """
     if not x_webhook_token:
         raise HTTPException(status_code=401, detail="Missing X-Webhook-Token header")
-    
+
     db = get_db()
-    
+
     # Find webhook client by token (support both 'token' and 'api_token' fields)
     client = await db.webhook_clients.find_one(
         {
@@ -180,11 +198,20 @@ async def verify_webhook_token(x_webhook_token: str = Header(None, alias="X-Webh
         },
         {"_id": 0}
     )
-    
+
     if not client:
         raise HTTPException(status_code=401, detail="Invalid or disabled webhook token")
-    
+
     return client
+
+
+def _webhook_scope_id(webhook_client: dict) -> str:
+    return str(
+        webhook_client.get("id")
+        or webhook_client.get("_id")
+        or webhook_client.get("name")
+        or "webhook_client"
+    )
 
 
 # ========================================
@@ -198,24 +225,26 @@ async def upsert_client(
 ):
     """
     Create or find user from external identity.
-    
+
     Flow:
     1. Check if external_id is already linked to a user
     2. If not, check if phone/email matches existing user
     3. If no match, auto-create new user
-    4. Return user info with link status
+    4. Link external identity
+    5. (NEW) If referral_code provided, apply it one-time (lifetime link)
+    6. Return user info with link status
     """
     db = get_db()
-    
+
     # Normalize source
     source = request.source.lower()
-    
+
     # 1. Check if external_id is already linked
     existing_link = await db.external_identities.find_one({
         "external_id": request.external_id,
         "source": source
     }, {"_id": 0})
-    
+
     if existing_link:
         # User already linked
         user = await db.users.find_one({"id": existing_link["user_id"]}, {"_id": 0, "password_hash": 0})
@@ -227,21 +256,21 @@ async def upsert_client(
                 external_identity_linked=True,
                 source=source
             )
-    
+
     # 2. Try to find user by phone or email
     user = None
     if request.phone:
         user = await db.users.find_one({"phone": request.phone}, {"_id": 0, "password_hash": 0})
     if not user and request.email:
         user = await db.users.find_one({"email": request.email}, {"_id": 0, "password_hash": 0})
-    
+
     is_new = False
-    
+
     if not user:
         # 3. Auto-create new user
         is_new = True
         user_id = str(uuid.uuid4())
-        
+
         # Generate unique username
         base_username = request.name.lower().replace(" ", "_")[:12] if request.name else f"user_{user_id[:6]}"
         username = base_username
@@ -249,10 +278,10 @@ async def upsert_client(
         while await db.users.find_one({"username": username}):
             username = f"{base_username}_{counter}"
             counter += 1
-        
+
         # Generate referral code
         referral_code = ''.join(secrets.choice('ABCDEFGHJKLMNPQRSTUVWXYZ23456789') for _ in range(8))
-        
+
         user = {
             "id": user_id,
             "username": username,
@@ -267,7 +296,7 @@ async def upsert_client(
             "disabled": False,
             "created_at": datetime.now(timezone.utc).isoformat()
         }
-        
+
         await db.users.insert_one(user)
         # Ensure wallet exists via canonical service (idempotent).
         try:
@@ -276,10 +305,9 @@ async def upsert_client(
             # Non-fatal: wallet will be lazily created on first balance access.
             pass
 
-        
         user.pop("_id", None)
         logger.info(f"Created new user {user_id} from webhook source {source}")
-    
+
     # 4. Link external identity if not already linked
     await db.external_identities.update_one(
         {"external_id": request.external_id, "source": source},
@@ -292,7 +320,32 @@ async def upsert_client(
         }},
         upsert=True
     )
-    
+
+    # 5. (NEW) Apply referral code if provided (do not break upsert on failure)
+    if request.referral_code:
+        try:
+            ReferralService.set_db(db)
+            await ReferralService.apply_referral_code(
+                user_id=user["id"],
+                referral_code=request.referral_code,
+                source=source
+            )
+        except ValueError as e:
+            await log_webhook_event(
+                db,
+                event_type="referral_apply_failed",
+                source=source,
+                webhook_client_id=_webhook_scope_id(webhook_client),
+                payload_summary={
+                    "external_id": request.external_id,
+                    "user_id": user.get("id"),
+                    "referral_code": request.referral_code,
+                },
+                result_status="error",
+                error_message=str(e),
+                related_ids={"user_id": user.get("id")}
+            )
+
     return ClientUpsertResponse(
         user_id=user["id"],
         username=user["username"],
@@ -300,6 +353,93 @@ async def upsert_client(
         external_identity_linked=True,
         source=source
     )
+
+
+# ========================================
+# ENDPOINT: APPLY REFERRAL CODE (ONE-TIME)
+# ========================================
+
+@router.post("/referrals/apply", response_model=ApplyReferralResponse)
+async def apply_referral(
+    payload: ApplyReferralRequest,
+    request: Request,
+    webhook_client: dict = Depends(verify_webhook_token),
+    idempotency_key: str | None = Depends(get_idempotency_key),
+):
+    """
+    Apply a referral code to an existing user (one-time lifetime).
+
+    Use cases:
+    - Chatwoot: user created via /clients/upsert first, then later user sends referral code in chat.
+    - External referral site: user exists, then apply code once.
+
+    Identification:
+    - Provide user_id OR (external_id + source)
+    """
+    db = get_db()
+    scope_id = _webhook_scope_id(webhook_client)
+
+    if idempotency_key:
+        cached = await check_idempotency(idempotency_key, scope_id, request.url.path)
+        if cached is not None:
+            return cached
+
+    user_id = payload.user_id
+    source = (payload.source or "webhook").lower()
+
+    if not user_id:
+        if not payload.external_id or not payload.source:
+            raise HTTPException(status_code=400, detail="Provide either user_id or (external_id + source)")
+        identity = await db.external_identities.find_one(
+            {"external_id": payload.external_id, "source": payload.source.lower()},
+            {"_id": 0}
+        )
+        if not identity:
+            raise HTTPException(status_code=404, detail="External identity not linked")
+        user_id = identity["user_id"]
+        source = payload.source.lower()
+
+    try:
+        ReferralService.set_db(db)
+        res = await ReferralService.apply_referral_code(
+            user_id=user_id,
+            referral_code=payload.referral_code,
+            source=source
+        )
+    except ValueError as e:
+        await log_webhook_event(
+            db,
+            event_type="referral_apply",
+            source=source,
+            webhook_client_id=scope_id,
+            payload_summary={"user_id": user_id, "external_id": payload.external_id, "referral_code": payload.referral_code},
+            result_status="error",
+            error_message=str(e),
+            related_ids={"user_id": user_id}
+        )
+        raise HTTPException(status_code=400, detail=str(e))
+
+    await log_webhook_event(
+        db,
+        event_type="referral_apply",
+        source=source,
+        webhook_client_id=scope_id,
+        payload_summary={"user_id": user_id, "external_id": payload.external_id, "referral_code": payload.referral_code},
+        result_status="success",
+        related_ids={"user_id": user_id, "referred_by": res.get("referred_by")}
+    )
+
+    response = ApplyReferralResponse(
+        status=res.get("status", "linked"),
+        user_id=res["user_id"],
+        referred_by=res.get("referred_by"),
+        referral_code_used=res.get("referral_code_used"),
+    )
+
+    if idempotency_key:
+        await save_idempotency(idempotency_key, scope_id, request.url.path, response.model_dump())
+
+    return response
 
 
 # ========================================
@@ -313,19 +453,19 @@ async def generate_magic_link(
 ):
     """
     Generate magic link for user login.
-    
+
     Magic link:
     - Valid for 10 minutes
     - Single-use
     - If user has no password, they MUST set one on first use
-    
+
     Can identify user by external_id or user_id.
     """
     db = get_db()
-    
+
     # Find user
     user = None
-    
+
     if request.user_id:
         user = await db.users.find_one({"id": request.user_id}, {"_id": 0, "password_hash": 0})
     elif request.external_id:
@@ -334,16 +474,16 @@ async def generate_magic_link(
             "external_id": request.external_id,
             "source": request.source.lower()
         }, {"_id": 0})
-        
+
         if identity:
             user = await db.users.find_one({"id": identity["user_id"]}, {"_id": 0, "password_hash": 0})
-    
+
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    
+
     if user.get("disabled"):
         raise HTTPException(status_code=403, detail="User account is disabled")
-    
+
     # SPEC COMPLIANCE: Rate limit magic link generation (max 2 per day per user)
     # Per spec section 11: "rate limit magic link generation per identity"
     one_day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
@@ -351,20 +491,20 @@ async def generate_magic_link(
         "user_id": user["id"],
         "created_at": {"$gte": one_day_ago}
     })
-    
+
     if recent_links_count >= 2:
         raise HTTPException(
-            status_code=429, 
+            status_code=429,
             detail="Too many magic link requests. Maximum 2 per day. Try again later."
         )
-    
+
     # Generate secure token
     token = secrets.token_urlsafe(32)
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
-    
+
     # Determine if password is required
     requires_password = not user.get("has_password", False)
-    
+
     # Store magic link
     magic_link_id = str(uuid.uuid4())
     await db.magic_links.insert_one({
@@ -379,14 +519,14 @@ async def generate_magic_link(
         "expires_at": expires_at.isoformat(),
         "used_at": None
     })
-    
+
     # Build magic link URL
     import os
     frontend_url = os.environ.get("FRONTEND_URL", "http://localhost:3000")
     magic_link_url = f"{frontend_url}/auth/magic?token={token}"
-    
+
     logger.info(f"Generated magic link for user {user['id']} from source {request.source}")
-    
+
     return MagicLinkResponse(
         magic_link_url=magic_link_url,
         token=token,
@@ -403,7 +543,7 @@ async def generate_magic_link(
 @router.post("/link")
 async def consume_link_code(
     request: LinkCodeConsumeRequest,
-    db = Depends(get_db),
+    db=Depends(get_db),
 ):
     """Consume a one-time link code to attach an external identity to an existing user.
 
@@ -483,6 +623,7 @@ async def consume_link_code(
     # 7) Invalidate/delete link code doc is no longer necessary since status=used
     return {"success": True, "message": "Link code consumed successfully"}
 
+
 @router.post("/orders", response_model=WebhookOrderResponse)
 async def create_walletless_order(
     request: WebhookOrderRequest,
@@ -490,19 +631,19 @@ async def create_walletless_order(
 ):
     """
     Create walletless order from external client.
-    
+
     IDEMPOTENT: Safe to retry with same external_order_id.
-    
+
     Key differences from app orders:
     - Wallet balance NOT affected
     - Payment method bonus_percent NOT applied
     - All other rules apply: game rules, fees, reviewer approval, referral commissions
     """
     db = get_db()
-    
+
     source = request.source.lower()
     client_id = webhook_client.get("id", "unknown")
-    
+
     # Build payload summary for logging
     payload_summary = {
         "external_order_id": request.external_order_id,
@@ -511,7 +652,7 @@ async def create_walletless_order(
         "order_type": request.order.get("type"),
         "amount": request.order.get("amount")
     }
-    
+
     # ========================================
     # IDEMPOTENCY CHECK
     # ========================================
@@ -519,7 +660,7 @@ async def create_walletless_order(
         "external_order_id": request.external_order_id,
         "source": source
     }, {"_id": 0})
-    
+
     if existing:
         # Log idempotent hit
         await log_webhook_event(
@@ -532,7 +673,7 @@ async def create_walletless_order(
             result_status="idempotent",
             related_ids={"order_id": existing["id"], "payment_request_id": existing.get("payment_request_id")}
         )
-        
+
         # Return existing order status
         return WebhookOrderResponse(
             order_id=existing["id"],
@@ -542,28 +683,28 @@ async def create_walletless_order(
             payment_request_id=existing.get("payment_request_id"),
             message="Order already exists (idempotent response)"
         )
-    
+
     # ========================================
     # FIND OR CREATE USER
     # ========================================
     user = None
-    
+
     # First try external identity
     identity = await db.external_identities.find_one({
         "external_id": request.external_user_id,
         "source": source
     }, {"_id": 0})
-    
+
     if identity:
         user = await db.users.find_one({"id": identity["user_id"]}, {"_id": 0, "password_hash": 0})
-    
+
     # Try client info if no identity link
     if not user and request.client:
         if request.client.get("phone"):
             user = await db.users.find_one({"phone": request.client["phone"]}, {"_id": 0, "password_hash": 0})
         if not user and request.client.get("email"):
             user = await db.users.find_one({"email": request.client["email"]}, {"_id": 0, "password_hash": 0})
-    
+
     # ========================================
     # VALIDATE PAYMENT METHOD
     # ========================================
@@ -571,10 +712,10 @@ async def create_walletless_order(
         "code": request.payment_method_code,
         "is_enabled": True
     }, {"_id": 0})
-    
+
     if not payment_method:
         raise HTTPException(status_code=400, detail=f"Payment method '{request.payment_method_code}' not found or disabled")
-    
+
     # ========================================
     # VALIDATE ORDER
     # ========================================
@@ -582,18 +723,18 @@ async def create_walletless_order(
     order_type = order_data.get("type")
     amount = order_data.get("amount", 0)
     game_id = order_data.get("game_id")
-    
+
     if order_type not in ["game_load", "game_redeem"]:
         raise HTTPException(status_code=400, detail="Order type must be 'game_load' or 'game_redeem'")
-    
+
     if amount <= 0:
         raise HTTPException(status_code=400, detail="Amount must be positive")
-    
+
     # ========================================
     # CREATE WEBHOOK ORDER
     # ========================================
     order_id = str(uuid.uuid4())
-    
+
     webhook_order = {
         "id": order_id,
         "external_order_id": request.external_order_id,
@@ -611,18 +752,18 @@ async def create_walletless_order(
         "status": "pending_link" if not user else "pending_approval",
         "created_at": datetime.now(timezone.utc).isoformat()
     }
-    
+
     await db.webhook_orders.insert_one(webhook_order)
-    
+
     # ========================================
     # CREATE PAYMENT REQUEST IF USER FOUND
     # ========================================
     payment_request_id = None
-    
+
     if user:
         # Create payment request for reviewer approval
         payment_request_id = str(uuid.uuid4())
-        
+
         payment_request = {
             "id": payment_request_id,
             "user_id": user["id"],
@@ -641,18 +782,18 @@ async def create_walletless_order(
             "notes": f"[{source.upper()}] Webhook order - Walletless",
             "created_at": datetime.now(timezone.utc).isoformat()
         }
-        
+
         await db.payment_requests.insert_one(payment_request)
-        
+
         # TASK A: Dispatch to reviewer (Telegram or webhook) via ReviewerDispatcher
         from services.reviewer_dispatcher import ReviewerDispatcher
         ReviewerDispatcher.set_db(db)
-        
+
         # Dispatch in background (non-blocking)
         payment_request_copy = payment_request.copy()
         payment_request_copy.pop('_id', None)  # Remove MongoDB _id
         asyncio.create_task(ReviewerDispatcher.dispatch_payment_request(payment_request_copy))
-        
+
         # Update webhook order with payment request
         await db.webhook_orders.update_one(
             {"id": order_id},
@@ -661,11 +802,11 @@ async def create_walletless_order(
                 "payment_request_id": payment_request_id
             }}
         )
-        
+
         logger.info(f"Created walletless order {order_id} for user {user['id']} from {source}")
     else:
         logger.info(f"Created pending webhook order {order_id} - user not linked yet")
-    
+
     # PATCH 6: Log successful webhook event
     await log_webhook_event(
         db,
@@ -681,7 +822,7 @@ async def create_walletless_order(
             "payment_request_id": payment_request_id
         }
     )
-    
+
     return WebhookOrderResponse(
         order_id=order_id,
         external_order_id=request.external_order_id,
@@ -706,15 +847,15 @@ async def get_order_status(
     Get status of a webhook order by external_order_id.
     """
     db = get_db()
-    
+
     order = await db.webhook_orders.find_one({
         "external_order_id": external_order_id,
         "source": source.lower()
     }, {"_id": 0})
-    
+
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    
+
     # Enrich with payment request status if available
     payment_request = None
     if order.get("payment_request_id"):
@@ -722,7 +863,7 @@ async def get_order_status(
             {"id": order["payment_request_id"]},
             {"_id": 0}
         )
-    
+
     return {
         "order_id": order["id"],
         "external_order_id": order["external_order_id"],
@@ -752,7 +893,7 @@ async def list_payment_methods(
     For external clients to display payment options.
     """
     db = get_db()
-    
+
     # Support both legacy (enabled, deposit_enabled) and new (is_enabled, flow) patterns
     query = {
         "$or": [
@@ -762,25 +903,25 @@ async def list_payment_methods(
             {"enabled": True, "flow": {"$exists": False}}  # Legacy without flow field
         ]
     }
-    
+
     methods = await db.payment_methods.find(query, {"_id": 0}).to_list(50)
-    
+
     import os
     backend_url = os.environ.get("REACT_APP_BACKEND_URL", "")
-    
+
     result = []
     for m in methods:
         # Filter out methods that don't support this flow
-        if flow == "deposit" and m.get("deposit_enabled") == False:
+        if flow == "deposit" and m.get("deposit_enabled") is False:
             continue
-        if flow == "withdraw" and m.get("withdraw_enabled") == False:
+        if flow == "withdraw" and m.get("withdraw_enabled") is False:
             continue
-        
+
         # Build full QR image URL if exists
         qr_url = m.get("qr_image_url") or m.get("qr_code_url")
         if qr_url and not qr_url.startswith("http"):
             qr_url = f"{backend_url}{qr_url}"
-        
+
         result.append(PaymentMethodWebhookResponse(
             id=m.get("id", ""),
             code=m.get("code", m.get("method", "")),
@@ -792,7 +933,7 @@ async def list_payment_methods(
             min_amount=m.get("min_amount"),
             max_amount=m.get("max_amount")
         ))
-    
+
     return result
 
 
@@ -811,32 +952,32 @@ async def reviewer_decision_callback(
 ):
     """
     Callback endpoint for external reviewer systems to approve/reject payment requests.
-    
+
     Security:
     - Verifies HMAC signature if secret is configured
     - Replay protection via timestamp validation
     - Idempotent - safe to retry
-    
+
     Decision: 'approve' or 'reject'
     """
     db = get_db()
-    
+
     # 1. Get reviewer target configuration
     target = await db.reviewer_targets.find_one({"id": reviewer_target_id}, {"_id": 0})
     if not target:
         raise HTTPException(status_code=404, detail="Reviewer target not found")
-    
+
     if not target.get("enabled"):
         raise HTTPException(status_code=403, detail="Reviewer target is disabled")
-    
+
     # 2. SECURITY: Verify signature if secret exists
     webhook_config = target.get("webhook_config", {})
     secret = webhook_config.get("secret")
-    
+
     if secret:
         if not x_signature or not x_timestamp:
             raise HTTPException(status_code=401, detail="Missing signature or timestamp headers")
-        
+
         # Verify timestamp to prevent replay attacks (max 5 minutes old)
         try:
             timestamp_dt = datetime.fromisoformat(x_timestamp.replace("Z", "+00:00"))
@@ -847,7 +988,7 @@ async def reviewer_decision_callback(
                 raise HTTPException(status_code=401, detail="Request timestamp in future")
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Invalid timestamp format: {e}")
-        
+
         # Verify HMAC signature
         import hmac
         import hashlib
@@ -857,15 +998,15 @@ async def reviewer_decision_callback(
             signature_data.encode(),
             hashlib.sha256
         ).hexdigest()
-        
+
         if not hmac.compare_digest(x_signature, expected_signature):
             logger.warning(f"Invalid signature for reviewer decision: {request_id}")
             raise HTTPException(status_code=401, detail="Invalid signature")
-    
+
     # 3. Process decision via ReviewerDispatcher
     from services.reviewer_dispatcher import ReviewerDispatcher
     ReviewerDispatcher.set_db(db)
-    
+
     # Normalize action
     if decision == "approve":
         action = "approve"
@@ -873,7 +1014,7 @@ async def reviewer_decision_callback(
         action = "reject"
     else:
         raise HTTPException(status_code=400, detail=f"Invalid decision: {decision}")
-    
+
     success, message = await ReviewerDispatcher.process_decision(
         request_id=request_id,
         action=action,
@@ -881,13 +1022,13 @@ async def reviewer_decision_callback(
         actor_type="webhook_reviewer",
         actor_id=reviewer_target_id
     )
-    
+
     if not success:
         # Check if it's an idempotent response (already processed)
         if "already" in message.lower() or "idempotent" in message.lower():
             return {"success": True, "message": message, "idempotent": True}
         raise HTTPException(status_code=400, detail=message)
-    
+
     return {"success": True, "message": message, "request_id": request_id}
 
 
@@ -901,7 +1042,7 @@ async def register_webhook_client(
     request: Request,
     admin_id: str = Depends(require_admin_bearer),
     idempotency_key: str | None = Depends(get_idempotency_key),
-    db = Depends(get_db),
+    db=Depends(get_db),
 ):
     """Register a webhook client.
 
